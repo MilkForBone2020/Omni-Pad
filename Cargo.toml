@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["crates/omni_core", "crates/omni_export", "crates/omni_pad"]
+
+
+

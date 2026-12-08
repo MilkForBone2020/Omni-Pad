@@ -1,0 +1,9 @@
+[package]
+name = "omni_export"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gif = "0.14.2"
+omni_core = { version = "0.1.0", path = "../omni_core" }
+tiny-skia = "0.12.0"

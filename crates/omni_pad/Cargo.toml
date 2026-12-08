@@ -1,0 +1,15 @@
+[package]
+name = "omni_pad"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+egui = "0.38.0"
+omni_core = { version = "0.1.0", path = "../omni_core" }
+omni_export = { version = "0.1.0", path = "../omni_export" }
+rfd = "0.18.0"
+
+# Linux backends are only so the app can also be built/tested on Linux; Windows needs none.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["x11", "wayland"] }
