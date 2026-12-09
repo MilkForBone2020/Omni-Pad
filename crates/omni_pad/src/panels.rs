@@ -230,9 +230,29 @@ pub fn layers(app: &mut OmniPadApp, ui: &mut egui::Ui) {
                 let editing = matches!(&app.renaming_layer, Some((idx, _)) if *idx == i);
                 if editing {
                     let (_, text) = app.renaming_layer.as_mut().unwrap();
-                    let resp = ui.text_edit_singleline(text);
-                    resp.request_focus();
-                    if resp.lost_focus() {
+                    let mut output = egui::TextEdit::singleline(text)
+                        .desired_width(130.0)
+                        .show(ui);
+                    let resp = output.response.clone();
+                    // Grab focus once when renaming starts, with the old name selected so
+                    // typing replaces it. (Grabbing focus every frame was the bug that
+                    // stopped Enter from confirming the new name.)
+                    if app.rename_needs_focus {
+                        resp.request_focus();
+                        let all = egui::text::CCursorRange::select_all_str(text);
+                        output.state.cursor.set_char_range(Some(all));
+                        output.state.store(ui.ctx(), resp.id);
+                        app.rename_needs_focus = false;
+                    }
+                    let (enter, escape) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::Enter),
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if escape {
+                        app.renaming_layer = None; // cancel, keep the old name
+                    } else if enter || resp.lost_focus() {
                         let (_, name) = app.renaming_layer.take().unwrap();
                         let name = name.trim().to_string();
                         if !name.is_empty() && name != app.doc.layers[i].name {
@@ -248,6 +268,7 @@ pub fn layers(app: &mut OmniPadApp, ui: &mut egui::Ui) {
                     }
                     if resp.double_clicked() {
                         app.renaming_layer = Some((i, layer.name.clone()));
+                        app.rename_needs_focus = true;
                     }
                 }
             });
@@ -256,126 +277,6 @@ pub fn layers(app: &mut OmniPadApp, ui: &mut egui::Ui) {
     for c in commands {
         app.execute(c);
     }
-}
-
-pub fn timeline(app: &mut OmniPadApp, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.button("|<").on_hover_text("First frame").clicked() {
-            app.playing = false;
-            app.set_frame(0);
-        }
-        if ui.button("<").on_hover_text("Previous frame (←)").clicked() {
-            app.playing = false;
-            app.step_frame(-1);
-        }
-        let play_label = if app.playing { "Pause" } else { "Play" };
-        if ui
-            .button(play_label)
-            .on_hover_text("Play / pause (Space)")
-            .clicked()
-        {
-            app.toggle_play();
-        }
-        if ui.button(">").on_hover_text("Next frame (→)").clicked() {
-            app.playing = false;
-            app.step_frame(1);
-        }
-        ui.toggle_value(&mut app.looping, "Loop")
-            .on_hover_text("Loop playback");
-
-        ui.separator();
-        if ui
-            .button("+ Frame")
-            .on_hover_text("Insert a blank frame after this one")
-            .clicked()
-        {
-            let at = app.current_frame + 1;
-            app.execute(Command::InsertFrame { at, cels: vec![] });
-            app.set_frame(at);
-        }
-        if ui
-            .button("Duplicate")
-            .on_hover_text("Copy this frame")
-            .clicked()
-        {
-            let at = app.current_frame + 1;
-            // Tiles are shared copy-on-write, so this copy is cheap.
-            let cels = app
-                .doc
-                .layers
-                .iter()
-                .map(|l| l.frames[app.current_frame].clone())
-                .collect();
-            app.execute(Command::InsertFrame { at, cels });
-            app.set_frame(at);
-        }
-        let can_delete = app.doc.frame_count() > 1;
-        if ui
-            .add_enabled(can_delete, egui::Button::new("Delete"))
-            .on_hover_text("Delete this frame")
-            .clicked()
-        {
-            app.execute(Command::DeleteFrame {
-                at: app.current_frame,
-            });
-        }
-
-        ui.separator();
-        let mut fps = app.doc.fps;
-        ui.label("FPS");
-        ui.add(egui::DragValue::new(&mut fps).range(1..=60).speed(0.1));
-        if fps != app.doc.fps {
-            app.execute(Command::SetFps { fps });
-        }
-        ui.label(format!(
-            "Frame {} / {}",
-            app.current_frame + 1,
-            app.doc.frame_count()
-        ));
-    });
-    ui.add_space(4.0);
-
-    // Frame strip.
-    egui::ScrollArea::horizontal().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for f in 0..app.doc.frame_count() {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 40.0), Sense::click());
-                let selected = f == app.current_frame;
-                let fill = if selected {
-                    Color32::from_rgb(70, 120, 200)
-                } else if resp.hovered() {
-                    Color32::from_gray(75)
-                } else {
-                    Color32::from_gray(58)
-                };
-                let p = ui.painter();
-                p.rect_filled(rect, 3.0, fill);
-                p.text(
-                    rect.center_top() + Vec2::new(0.0, 10.0),
-                    egui::Align2::CENTER_CENTER,
-                    (f + 1).to_string(),
-                    egui::FontId::proportional(11.0),
-                    Color32::from_gray(220),
-                );
-                if app.doc.frame_has_content(f) {
-                    p.circle_filled(
-                        rect.center_bottom() - Vec2::new(0.0, 10.0),
-                        4.0,
-                        Color32::WHITE,
-                    );
-                }
-                if resp.clicked() {
-                    app.playing = false;
-                    app.set_frame(f);
-                }
-                if selected && app.playing {
-                    resp.scroll_to_me(None);
-                }
-            }
-        });
-    });
 }
 
 pub fn status_bar(app: &mut OmniPadApp, ui: &mut egui::Ui) {

@@ -63,6 +63,9 @@ pub struct OmniPadApp {
 
     pub canvas: CanvasState,
     pub renaming_layer: Option<(usize, String)>,
+    /// Set when renaming starts, so the text box grabs keyboard focus once.
+    pub rename_needs_focus: bool,
+    pub timeline: crate::timeline::TimelineState,
 
     pending: Option<Pending>,
     allow_close: bool,
@@ -104,6 +107,8 @@ impl OmniPadApp {
             play_clock: 0.0,
             canvas: CanvasState::default(),
             renaming_layer: None,
+            rename_needs_focus: false,
+            timeline: crate::timeline::TimelineState::default(),
             pending: None,
             allow_close: false,
             export: None,
@@ -602,9 +607,9 @@ impl eframe::App for OmniPadApp {
             .show(ui, |ui| panels::status_bar(self, ui));
         egui::Panel::bottom("timeline")
             .resizable(true)
-            .default_size(120.0)
-            .min_size(90.0)
-            .show(ui, |ui| panels::timeline(self, ui));
+            .default_size(230.0)
+            .min_size(150.0)
+            .show(ui, |ui| crate::timeline::show(self, ui));
         egui::Panel::left("tools")
             .resizable(false)
             .exact_size(230.0)

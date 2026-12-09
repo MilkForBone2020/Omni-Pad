@@ -27,9 +27,12 @@ Tagged versions (e.g. `v0.1.0`) also appear under **Releases**.
 - Brush presets: Ink pen, Pencil, Marker, Soft brush
 - A real eraser that rubs out pixels (soft or hard), not whole lines
 - Ctrl+click to pick a colour from the canvas
+- Timeline: a row per layer and a cell per frame (filled cells show where there's
+  drawing), frame thumbnails, a numbered ruler with a playhead you can drag to scrub,
+  and icon buttons for playback and frames. Ctrl+scroll over it to zoom
 - Frames: add, duplicate, delete, step through, play back at any FPS, with looping
 - Onion skin (previous frames in red, next frames in blue)
-- Layers: add, delete, show/hide, rename (double-click)
+- Layers: add, delete, show/hide, rename (double-click, Enter to confirm, Esc to cancel)
 - Unlimited undo / redo
 - Save / open `.omnipad` projects (with an "unsaved changes" prompt)
 - Export a GIF (full or half size) or a PNG sequence

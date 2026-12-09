@@ -4,6 +4,7 @@
 mod app;
 mod canvas;
 mod panels;
+mod timeline;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

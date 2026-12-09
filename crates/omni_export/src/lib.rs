@@ -61,6 +61,51 @@ pub fn render_frame(doc: &Document, frame: usize, scale: f32) -> Image {
     image
 }
 
+/// A small preview of a frame (background + visible layers), as premultiplied RGBA8.
+/// Each output pixel averages a 4×4 grid of samples, which is plenty for a thumbnail and
+/// far cheaper than compositing the full-size frame.
+pub fn render_thumbnail(doc: &Document, frame: usize, w: u32, h: u32) -> Vec<u8> {
+    const SAMPLES: u32 = 4;
+    let bg = doc.background;
+    let (sx, sy) = (doc.width as f32 / w as f32, doc.height as f32 / h as f32);
+    let layers: Vec<_> = doc
+        .layers
+        .iter()
+        .filter(|l| l.visible)
+        .filter_map(|l| l.frames.get(frame))
+        .filter(|f| !f.image.is_empty())
+        .map(|f| &f.image)
+        .collect();
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for j in 0..SAMPLES {
+                for i in 0..SAMPLES {
+                    let px = ((x as f32 + (i as f32 + 0.5) / SAMPLES as f32) * sx) as i32;
+                    let py = ((y as f32 + (j as f32 + 0.5) / SAMPLES as f32) * sy) as i32;
+                    let mut c = [bg.r, bg.g, bg.b, 255];
+                    for img in &layers {
+                        let p = img.pixel(px, py);
+                        if p[3] > 0 {
+                            blend_over(&mut c, p.map(|v| v as f32 / 255.0));
+                        }
+                    }
+                    for k in 0..4 {
+                        sum[k] += c[k] as u32;
+                    }
+                }
+            }
+            let n = SAMPLES * SAMPLES;
+            let o = ((y * w + x) * 4) as usize;
+            for k in 0..4 {
+                out[o + k] = ((sum[k] + n / 2) / n) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Shrink a premultiplied image by averaging all source pixels under each output pixel.
 fn downscale(src: &[u8], w: u32, h: u32, scale: f32) -> Image {
     let scale = scale.clamp(0.01, 1.0);
@@ -197,6 +242,11 @@ mod tests {
         };
         assert_eq!(px(32, 16), [255, 0, 0]);
         assert_eq!(px(0, 0), [255, 255, 255]);
+
+        let thumb = render_thumbnail(&doc, 0, 16, 8);
+        assert_eq!(thumb.len(), 16 * 8 * 4);
+        let mid = ((4 * 16 + 8) * 4) as usize;
+        assert!(thumb[mid] > 200 && thumb[mid + 1] < 150, "line shows in the thumbnail");
 
         let half = render_frame(&doc, 0, 0.5);
         assert_eq!((half.width, half.height), (32, 16));
