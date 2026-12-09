@@ -10,5 +10,7 @@
   non-obvious parts, and prefer simple patterns over clever ones.
 - Before pushing: `cargo fmt --all`, `cargo clippy --workspace --all-targets`,
   `cargo test --workspace`.
+- Drawing is raster (tiled pixels, premultiplied RGBA8) with a dab-based brush engine in
+  `omni_core::brush`. Paint changes are `Command::PaintTiles`.
 - egui is 0.38: panels are `egui::Panel::top/bottom/left/right(..).show(ui, ..)` and the
   app implements `eframe::App::ui`, not the older `update`.

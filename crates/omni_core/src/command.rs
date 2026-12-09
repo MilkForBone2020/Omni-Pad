@@ -4,35 +4,36 @@
 //! That gives us undo/redo for free and keeps the design simple:
 //!
 //! ```text
-//! apply(AddStroke)     -> returns RemoveStroke
-//! apply(RemoveStroke)  -> returns AddStroke (at the same position)
+//! apply(InsertFrame)  -> returns DeleteFrame
+//! apply(DeleteFrame)  -> returns InsertFrame (with the deleted drawings)
+//! apply(PaintTiles)   -> returns PaintTiles holding the tiles it replaced
 //! ```
 //!
 //! Commands are plain data and (de)serialize to JSON, e.g.
 //! `{"type":"insert_frame","at":3,"cels":[]}`. This is deliberate: the Claude integration will
 //! expose commands as tools, so the AI can only do things you could do yourself, and
-//! everything it does lands in the undo history.
+//! everything it does lands in the undo history. (`PaintTiles` carries raw pixels and is
+//! the one exception: it's produced by the brush engine and never sent as JSON.)
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::document::{Document, Frame, Layer, Stroke, StrokeId};
+use crate::document::{Document, Frame, Layer};
+use crate::raster::{Tile, TileCoord};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    /// Add a stroke to a layer's frame. `index: None` puts it on top.
-    AddStroke {
+    /// Replace pixel tiles on one layer's frame. `None` clears a tile.
+    /// Produced by the brush engine; applying it returns the same command holding the
+    /// tiles that were replaced, which is how painting is undone.
+    #[serde(skip)]
+    PaintTiles {
         layer: usize,
         frame: usize,
-        stroke: Stroke,
-        #[serde(default)]
-        index: Option<usize>,
-    },
-    RemoveStroke {
-        layer: usize,
-        frame: usize,
-        stroke_id: StrokeId,
+        /// Only used for the undo label ("Paint" / "Erase").
+        erase: bool,
+        tiles: Vec<(TileCoord, Option<Tile>)>,
     },
     /// Insert a frame at `at` on every layer. `cels` is either empty (blank frames)
     /// or holds exactly one frame per layer (used by duplicate and by undoing a delete).
@@ -75,8 +76,6 @@ pub enum Command {
 pub enum CommandError {
     NoSuchLayer(usize),
     NoSuchFrame(usize),
-    NoSuchStroke(StrokeId),
-    DuplicateStroke(StrokeId),
     LastLayer,
     LastFrame,
     Invalid(String),
@@ -87,8 +86,6 @@ impl fmt::Display for CommandError {
         match self {
             CommandError::NoSuchLayer(i) => write!(f, "there is no layer {i}"),
             CommandError::NoSuchFrame(i) => write!(f, "there is no frame {i}"),
-            CommandError::NoSuchStroke(id) => write!(f, "there is no stroke {}", id.0),
-            CommandError::DuplicateStroke(id) => write!(f, "stroke {} already exists", id.0),
             CommandError::LastLayer => write!(f, "can't delete the last layer"),
             CommandError::LastFrame => write!(f, "can't delete the last frame"),
             CommandError::Invalid(msg) => write!(f, "{msg}"),
@@ -102,8 +99,8 @@ impl Command {
     /// Human-readable name for menus and the history list ("Undo Add Stroke").
     pub fn label(&self) -> String {
         match self {
-            Command::AddStroke { .. } => "Draw Stroke".into(),
-            Command::RemoveStroke { .. } => "Erase Stroke".into(),
+            Command::PaintTiles { erase: false, .. } => "Paint".into(),
+            Command::PaintTiles { erase: true, .. } => "Erase".into(),
             Command::InsertFrame { cels, .. } if cels.is_empty() => "Insert Frame".into(),
             Command::InsertFrame { .. } => "Duplicate Frame".into(),
             Command::DeleteFrame { .. } => "Delete Frame".into(),
@@ -119,51 +116,22 @@ impl Command {
     /// Apply to `doc` and return the inverse command. On error, `doc` is left unchanged.
     pub fn apply(self, doc: &mut Document) -> Result<Command, CommandError> {
         match self {
-            Command::AddStroke {
+            Command::PaintTiles {
                 layer,
                 frame,
-                stroke,
-                index,
+                erase,
+                tiles,
             } => {
-                if stroke.points.is_empty() {
-                    return Err(CommandError::Invalid("stroke has no points".into()));
-                }
-                if !(stroke.width.is_finite() && stroke.width > 0.0) {
-                    return Err(CommandError::Invalid(
-                        "stroke width must be positive".into(),
-                    ));
-                }
-                let id = stroke.id;
-                let f = frame_mut(doc, layer, frame)?;
-                if f.strokes.iter().any(|s| s.id == id) {
-                    return Err(CommandError::DuplicateStroke(id));
-                }
-                let i = index.unwrap_or(f.strokes.len()).min(f.strokes.len());
-                f.strokes.insert(i, stroke);
-                Ok(Command::RemoveStroke {
+                let image = &mut frame_mut(doc, layer, frame)?.image;
+                let old = tiles
+                    .into_iter()
+                    .map(|(coord, tile)| (coord, image.set_tile(coord, tile)))
+                    .collect();
+                Ok(Command::PaintTiles {
                     layer,
                     frame,
-                    stroke_id: id,
-                })
-            }
-
-            Command::RemoveStroke {
-                layer,
-                frame,
-                stroke_id,
-            } => {
-                let f = frame_mut(doc, layer, frame)?;
-                let i = f
-                    .strokes
-                    .iter()
-                    .position(|s| s.id == stroke_id)
-                    .ok_or(CommandError::NoSuchStroke(stroke_id))?;
-                let stroke = f.strokes.remove(i);
-                Ok(Command::AddStroke {
-                    layer,
-                    frame,
-                    stroke,
-                    index: Some(i),
+                    erase,
+                    tiles: old,
                 })
             }
 

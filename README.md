@@ -4,8 +4,8 @@ A 2D animation tool for Windows that aims to do it all: hand-drawn frame-by-fram
 tweening and rigged cutout animation, mixed freely, with 3D scenes to animate inside, a
 built-in audio editor, and an AI assistant (Claude) that can work in the app with you.
 
-**Status: v0.1, the foundation.** You can draw, animate frame by frame and export a GIF.
-Everything else is on the roadmap below.
+**Status: v0.2, Krita-style brush engine.** You can paint, animate frame by frame and
+export a GIF. Everything else is on the roadmap below.
 
 ## Getting the app
 
@@ -20,12 +20,19 @@ Tagged versions (e.g. `v0.1.0`) also appear under **Releases**.
 > Windows may show a SmartScreen warning the first time because the .exe isn't signed.
 > Click **More info → Run anyway**.
 
-## What v0.1 can do
+## What v0.2 can do
 
-- Draw with a brush (size, colour, swatches) and erase whole strokes
+- Paint with a pixel brush engine like Krita's: smooth round brushes, soft edges,
+  opacity, flow, smoothing (stabiliser), and pen pressure for size and/or opacity
+- Brush presets: Ink pen, Pencil, Marker, Soft brush
+- A real eraser that rubs out pixels (soft or hard), not whole lines
+- Ctrl+click to pick a colour from the canvas
+- Timeline: a row per layer and a cell per frame (filled cells show where there's
+  drawing), frame thumbnails, a numbered ruler with a playhead you can drag to scrub,
+  and icon buttons for playback and frames. Ctrl+scroll over it to zoom
 - Frames: add, duplicate, delete, step through, play back at any FPS, with looping
 - Onion skin (previous frames in red, next frames in blue)
-- Layers: add, delete, show/hide, rename (double-click)
+- Layers: add, delete, show/hide, rename (double-click, Enter to confirm, Esc to cancel)
 - Unlimited undo / redo
 - Save / open `.omnipad` projects (with an "unsaved changes" prompt)
 - Export a GIF (full or half size) or a PNG sequence
@@ -36,6 +43,7 @@ Tagged versions (e.g. `v0.1.0`) also appear under **Releases**.
 | Key | Action |
 |---|---|
 | B / E | Brush / eraser |
+| Ctrl+click | Pick colour |
 | [ / ] | Smaller / bigger brush |
 | ← / → (or , / .) | Previous / next frame |
 | Space | Play / pause |
@@ -49,7 +57,8 @@ Tagged versions (e.g. `v0.1.0`) also appear under **Releases**.
 | Milestone | Contents |
 |---|---|
 | **1. Foundation** ✅ | Window, canvas, command system with undo, save format, frame-by-frame basics, GIF export |
-| 2. Real brush engine | GPU (wgpu) renderer, pen pressure (Windows Ink), textured brushes, raster layers, fill, selection |
+| **2a. Brush engine** ✅ | Tiled raster layers, round dab brushes, pressure, smoothing, pixel eraser, colour picker |
+| 2b. More painting | Textured/custom brush tips, fill bucket, selection & transform, smoother zoomed-out view (mipmaps), vector layers |
 | 3. Timeline & audio | Holds/exposures, layer groups, audio tracks with waveforms, scrubbing, lip-sync helpers |
 | 4. Claude integration | Chat panel; Claude calls the app's commands as tools (make brushes, inspect/fix rigs, batch edits), all undoable |
 | 5. Vector & tweening | Vector strokes/shapes, keyframes, easing curves, shape and motion tweens |

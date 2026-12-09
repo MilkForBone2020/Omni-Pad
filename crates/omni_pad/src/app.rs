@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
 use egui::{Key, KeyboardShortcut, Modifiers};
-use omni_core::{Command, Document, History, io as doc_io};
+use omni_core::{BrushSettings, Command, Document, History, io as doc_io};
 
 use crate::canvas::{self, CanvasState};
 use crate::panels;
@@ -51,8 +51,10 @@ pub struct OmniPadApp {
 
     pub tool: Tool,
     pub brush_color: egui::Color32,
-    pub brush_size: f32,
-    pub eraser_size: f32,
+    pub brush: BrushSettings,
+    pub eraser: BrushSettings,
+    /// Name of the brush preset last picked (shown highlighted in the panel).
+    pub brush_preset: &'static str,
     pub onion: OnionSkin,
 
     pub playing: bool,
@@ -61,6 +63,9 @@ pub struct OmniPadApp {
 
     pub canvas: CanvasState,
     pub renaming_layer: Option<(usize, String)>,
+    /// Set when renaming starts, so the text box grabs keyboard focus once.
+    pub rename_needs_focus: bool,
+    pub timeline: crate::timeline::TimelineState,
 
     pending: Option<Pending>,
     allow_close: bool,
@@ -82,8 +87,15 @@ impl OmniPadApp {
             active_layer: 0,
             tool: Tool::Brush,
             brush_color: egui::Color32::BLACK,
-            brush_size: 6.0,
-            eraser_size: 16.0,
+            brush: (crate::panels::BRUSH_PRESETS[0].1)(),
+            eraser: BrushSettings {
+                size: 30.0,
+                hardness: 0.6,
+                smoothing: 0.2,
+                pressure_size: true,
+                ..Default::default()
+            },
+            brush_preset: crate::panels::BRUSH_PRESETS[0].0,
             onion: OnionSkin {
                 enabled: true,
                 before: 1,
@@ -95,6 +107,8 @@ impl OmniPadApp {
             play_clock: 0.0,
             canvas: CanvasState::default(),
             renaming_layer: None,
+            rename_needs_focus: false,
+            timeline: crate::timeline::TimelineState::default(),
             pending: None,
             allow_close: false,
             export: None,
@@ -108,11 +122,17 @@ impl OmniPadApp {
     }
 
     /// Run a command through the undo history. All document edits come through here.
-    pub fn execute(&mut self, command: Command) {
-        if let Err(e) = self.history.execute(&mut self.doc, command) {
-            self.status = format!("Couldn't do that: {e}");
-        }
+    /// Returns false (and shows why in the status bar) if the command was refused.
+    pub fn execute(&mut self, command: Command) -> bool {
+        let ok = match self.history.execute(&mut self.doc, command) {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = format!("Couldn't do that: {e}");
+                false
+            }
+        };
         self.clamp_selection();
+        ok
     }
 
     pub fn undo(&mut self) {
@@ -372,14 +392,14 @@ impl OmniPadApp {
                 self.onion.enabled = !self.onion.enabled;
             }
             let size = match self.tool {
-                Tool::Brush => &mut self.brush_size,
-                Tool::Eraser => &mut self.eraser_size,
+                Tool::Brush => &mut self.brush.size,
+                Tool::Eraser => &mut self.eraser.size,
             };
             if i.key_pressed(Key::OpenBracket) {
                 *size = (*size / 1.25).max(1.0);
             }
             if i.key_pressed(Key::CloseBracket) {
-                *size = (*size * 1.25).min(400.0);
+                *size = (*size * 1.25).min(500.0);
             }
         });
     }
@@ -516,6 +536,7 @@ impl OmniPadApp {
                 ui.label("← →  previous / next frame");
                 ui.label("Space  play / pause");
                 ui.label("O  onion skin on/off");
+                ui.label("Ctrl+click  pick colour");
                 ui.label("Scroll  zoom     Middle-drag  pan");
                 ui.label("Ctrl+Z / Ctrl+Y  undo / redo");
             });
@@ -573,7 +594,9 @@ impl eframe::App for OmniPadApp {
         }
 
         self.poll_export(&ctx);
-        if self.pending.is_none() {
+        // No shortcuts mid-stroke: undoing or switching frames while the pen is down
+        // would pull the drawing out from under the brush.
+        if self.pending.is_none() && !self.canvas.is_painting() {
             self.handle_shortcuts(&ctx);
         }
         self.advance_playback(&ctx);
@@ -584,12 +607,12 @@ impl eframe::App for OmniPadApp {
             .show(ui, |ui| panels::status_bar(self, ui));
         egui::Panel::bottom("timeline")
             .resizable(true)
-            .default_size(120.0)
-            .min_size(90.0)
-            .show(ui, |ui| panels::timeline(self, ui));
+            .default_size(230.0)
+            .min_size(150.0)
+            .show(ui, |ui| crate::timeline::show(self, ui));
         egui::Panel::left("tools")
             .resizable(false)
-            .exact_size(190.0)
+            .exact_size(230.0)
             .show(ui, |ui| panels::tools(self, ui));
         egui::Panel::right("layers")
             .resizable(true)

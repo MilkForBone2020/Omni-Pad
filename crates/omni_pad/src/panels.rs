@@ -1,7 +1,7 @@
 //! Side panels: tools, layers, timeline and the status bar.
 
 use egui::{Color32, RichText, Sense, Vec2};
-use omni_core::{Command, Layer};
+use omni_core::{BrushSettings, Command, Layer};
 
 use crate::app::{OmniPadApp, Tool};
 
@@ -20,7 +20,62 @@ const SWATCHES: [Color32; 12] = [
     Color32::from_rgb(230, 120, 170),
 ];
 
+/// A named brush preset: its name and a function that produces its settings.
+pub type BrushPreset = (&'static str, fn() -> BrushSettings);
+
+/// Built-in brush presets.
+pub const BRUSH_PRESETS: [BrushPreset; 4] = [
+    ("Ink pen", || BrushSettings {
+        size: 8.0,
+        hardness: 0.95,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.08,
+        smoothing: 0.45,
+        pressure_size: true,
+        pressure_opacity: false,
+        min_size: 0.1,
+    }),
+    ("Pencil", || BrushSettings {
+        size: 3.0,
+        hardness: 0.9,
+        opacity: 0.9,
+        flow: 1.0,
+        spacing: 0.1,
+        smoothing: 0.2,
+        pressure_size: true,
+        pressure_opacity: true,
+        min_size: 0.4,
+    }),
+    ("Marker", || BrushSettings {
+        size: 20.0,
+        hardness: 0.8,
+        opacity: 0.6,
+        flow: 1.0,
+        spacing: 0.06,
+        smoothing: 0.2,
+        pressure_size: false,
+        pressure_opacity: false,
+        min_size: 0.5,
+    }),
+    ("Soft brush", || BrushSettings {
+        size: 60.0,
+        hardness: 0.0,
+        opacity: 1.0,
+        flow: 0.15,
+        spacing: 0.06,
+        smoothing: 0.1,
+        pressure_size: false,
+        pressure_opacity: true,
+        min_size: 0.5,
+    }),
+];
+
 pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical().show(ui, |ui| tools_contents(app, ui));
+}
+
+fn tools_contents(app: &mut OmniPadApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     ui.heading("Tools");
     ui.horizontal(|ui| {
@@ -31,8 +86,18 @@ pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
 
     match app.tool {
         Tool::Brush => {
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut app.brush_size, 1.0..=200.0).logarithmic(true));
+            ui.label(RichText::new("Presets").strong());
+            ui.horizontal_wrapped(|ui| {
+                for (name, make) in BRUSH_PRESETS {
+                    if ui
+                        .selectable_label(app.brush_preset == name, name)
+                        .clicked()
+                    {
+                        app.brush = make();
+                        app.brush_preset = name;
+                    }
+                }
+            });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Colour");
@@ -57,15 +122,16 @@ pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-        }
-        Tool::Eraser => {
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut app.eraser_size, 2.0..=300.0).logarithmic(true));
             ui.label(
-                RichText::new("Erases whole strokes on the active layer.")
+                RichText::new("Ctrl+click the canvas to pick a colour")
                     .small()
                     .weak(),
             );
+            ui.add_space(6.0);
+            brush_settings(ui, &mut app.brush, true);
+        }
+        Tool::Eraser => {
+            brush_settings(ui, &mut app.eraser, false);
         }
     }
 
@@ -81,6 +147,36 @@ pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
         });
         ui.label("Strength");
         ui.add(egui::Slider::new(&mut app.onion.opacity, 0.05..=1.0));
+    });
+}
+
+/// Sliders for one brush's settings.
+fn brush_settings(ui: &mut egui::Ui, b: &mut BrushSettings, show_flow: bool) {
+    let slider_width = ui.available_width() - 60.0;
+    ui.spacing_mut().slider_width = slider_width.max(80.0);
+    ui.label("Size  [ ]");
+    ui.add(egui::Slider::new(&mut b.size, 1.0..=500.0).logarithmic(true));
+    ui.label("Opacity");
+    ui.add(egui::Slider::new(&mut b.opacity, 0.01..=1.0));
+    ui.label("Hardness");
+    ui.add(egui::Slider::new(&mut b.hardness, 0.0..=1.0));
+    if show_flow {
+        ui.label("Flow");
+        ui.add(egui::Slider::new(&mut b.flow, 0.01..=1.0));
+    }
+    ui.label("Smoothing");
+    ui.add(egui::Slider::new(&mut b.smoothing, 0.0..=0.95));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Pen pressure").strong());
+    ui.checkbox(&mut b.pressure_size, "Changes size");
+    ui.checkbox(&mut b.pressure_opacity, "Changes opacity");
+    egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+        ui.label("Dab spacing");
+        ui.add(egui::Slider::new(&mut b.spacing, 0.02..=1.0).logarithmic(true));
+        ui.add_enabled_ui(b.pressure_size, |ui| {
+            ui.label("Smallest size (light pressure)");
+            ui.add(egui::Slider::new(&mut b.min_size, 0.0..=1.0));
+        });
     });
 }
 
@@ -134,9 +230,29 @@ pub fn layers(app: &mut OmniPadApp, ui: &mut egui::Ui) {
                 let editing = matches!(&app.renaming_layer, Some((idx, _)) if *idx == i);
                 if editing {
                     let (_, text) = app.renaming_layer.as_mut().unwrap();
-                    let resp = ui.text_edit_singleline(text);
-                    resp.request_focus();
-                    if resp.lost_focus() {
+                    let mut output = egui::TextEdit::singleline(text)
+                        .desired_width(130.0)
+                        .show(ui);
+                    let resp = output.response.clone();
+                    // Grab focus once when renaming starts, with the old name selected so
+                    // typing replaces it. (Grabbing focus every frame was the bug that
+                    // stopped Enter from confirming the new name.)
+                    if app.rename_needs_focus {
+                        resp.request_focus();
+                        let all = egui::text::CCursorRange::select_all_str(text);
+                        output.state.cursor.set_char_range(Some(all));
+                        output.state.store(ui.ctx(), resp.id);
+                        app.rename_needs_focus = false;
+                    }
+                    let (enter, escape) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::Enter),
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if escape {
+                        app.renaming_layer = None; // cancel, keep the old name
+                    } else if enter || resp.lost_focus() {
                         let (_, name) = app.renaming_layer.take().unwrap();
                         let name = name.trim().to_string();
                         if !name.is_empty() && name != app.doc.layers[i].name {
@@ -152,6 +268,7 @@ pub fn layers(app: &mut OmniPadApp, ui: &mut egui::Ui) {
                     }
                     if resp.double_clicked() {
                         app.renaming_layer = Some((i, layer.name.clone()));
+                        app.rename_needs_focus = true;
                     }
                 }
             });
@@ -160,129 +277,6 @@ pub fn layers(app: &mut OmniPadApp, ui: &mut egui::Ui) {
     for c in commands {
         app.execute(c);
     }
-}
-
-pub fn timeline(app: &mut OmniPadApp, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.button("|<").on_hover_text("First frame").clicked() {
-            app.playing = false;
-            app.set_frame(0);
-        }
-        if ui.button("<").on_hover_text("Previous frame (←)").clicked() {
-            app.playing = false;
-            app.step_frame(-1);
-        }
-        let play_label = if app.playing { "Pause" } else { "Play" };
-        if ui
-            .button(play_label)
-            .on_hover_text("Play / pause (Space)")
-            .clicked()
-        {
-            app.toggle_play();
-        }
-        if ui.button(">").on_hover_text("Next frame (→)").clicked() {
-            app.playing = false;
-            app.step_frame(1);
-        }
-        ui.toggle_value(&mut app.looping, "Loop")
-            .on_hover_text("Loop playback");
-
-        ui.separator();
-        if ui
-            .button("+ Frame")
-            .on_hover_text("Insert a blank frame after this one")
-            .clicked()
-        {
-            let at = app.current_frame + 1;
-            app.execute(Command::InsertFrame { at, cels: vec![] });
-            app.set_frame(at);
-        }
-        if ui
-            .button("Duplicate")
-            .on_hover_text("Copy this frame")
-            .clicked()
-        {
-            let at = app.current_frame + 1;
-            let mut cels: Vec<_> = app
-                .doc
-                .layers
-                .iter()
-                .map(|l| l.frames[app.current_frame].clone())
-                .collect();
-            // The copies need ids of their own.
-            for s in cels.iter_mut().flat_map(|f| &mut f.strokes) {
-                s.id = app.doc.next_stroke_id();
-            }
-            app.execute(Command::InsertFrame { at, cels });
-            app.set_frame(at);
-        }
-        let can_delete = app.doc.frame_count() > 1;
-        if ui
-            .add_enabled(can_delete, egui::Button::new("Delete"))
-            .on_hover_text("Delete this frame")
-            .clicked()
-        {
-            app.execute(Command::DeleteFrame {
-                at: app.current_frame,
-            });
-        }
-
-        ui.separator();
-        let mut fps = app.doc.fps;
-        ui.label("FPS");
-        ui.add(egui::DragValue::new(&mut fps).range(1..=60).speed(0.1));
-        if fps != app.doc.fps {
-            app.execute(Command::SetFps { fps });
-        }
-        ui.label(format!(
-            "Frame {} / {}",
-            app.current_frame + 1,
-            app.doc.frame_count()
-        ));
-    });
-    ui.add_space(4.0);
-
-    // Frame strip.
-    egui::ScrollArea::horizontal().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for f in 0..app.doc.frame_count() {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 40.0), Sense::click());
-                let selected = f == app.current_frame;
-                let fill = if selected {
-                    Color32::from_rgb(70, 120, 200)
-                } else if resp.hovered() {
-                    Color32::from_gray(75)
-                } else {
-                    Color32::from_gray(58)
-                };
-                let p = ui.painter();
-                p.rect_filled(rect, 3.0, fill);
-                p.text(
-                    rect.center_top() + Vec2::new(0.0, 10.0),
-                    egui::Align2::CENTER_CENTER,
-                    (f + 1).to_string(),
-                    egui::FontId::proportional(11.0),
-                    Color32::from_gray(220),
-                );
-                if app.doc.frame_has_content(f) {
-                    p.circle_filled(
-                        rect.center_bottom() - Vec2::new(0.0, 10.0),
-                        4.0,
-                        Color32::WHITE,
-                    );
-                }
-                if resp.clicked() {
-                    app.playing = false;
-                    app.set_frame(f);
-                }
-                if selected && app.playing {
-                    resp.scroll_to_me(None);
-                }
-            }
-        });
-    });
 }
 
 pub fn status_bar(app: &mut OmniPadApp, ui: &mut egui::Ui) {
