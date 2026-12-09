@@ -1,12 +1,12 @@
 //! The document model: everything that gets saved in a project file.
 //!
-//! Layout (v0.1):
+//! Layout:
 //!
 //! ```text
 //! Document
 //!  └─ layers: Vec<Layer>          (index 0 = bottom of the stack)
 //!      └─ frames: Vec<Frame>      (every layer has exactly `frame_count()` frames)
-//!          └─ strokes: Vec<Stroke> (drawn in order, last on top)
+//!          └─ image: RasterImage  (sparse 128×128 pixel tiles)
 //! ```
 //!
 //! The UI never mutates a `Document` directly. All edits go through
@@ -14,8 +14,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::raster::RasterImage;
+
 /// Bumped whenever the saved format changes in a way old versions can't read.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// An sRGB colour with straight (non-premultiplied) alpha.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,91 +41,19 @@ impl Color {
     }
 }
 
-/// A point on a stroke, in canvas pixels (origin top-left).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Point {
-    pub x: f32,
-    pub y: f32,
-    /// Pen pressure 0..=1. Mouse input records 1.0.
-    pub pressure: f32,
-}
-
-impl Point {
-    pub fn new(x: f32, y: f32) -> Self {
-        Point {
-            x,
-            y,
-            pressure: 1.0,
-        }
-    }
-}
-
-/// Unique (per document) identifier for a stroke. Stable across undo/redo and save/load.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct StrokeId(pub u64);
-
-/// One continuous pen stroke.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Stroke {
-    pub id: StrokeId,
-    pub points: Vec<Point>,
-    pub color: Color,
-    /// Diameter in canvas pixels at pressure 1.0.
-    pub width: f32,
-}
-
-impl Stroke {
-    /// Does any part of this stroke come within `radius` of `(x, y)`?
-    /// Used by the stroke eraser and, later, by selection tools.
-    pub fn hit_test(&self, x: f32, y: f32, radius: f32) -> bool {
-        let reach = radius + self.width * 0.5;
-        match self.points.as_slice() {
-            [] => false,
-            [p] => dist_sq(p.x, p.y, x, y) <= reach * reach,
-            pts => pts
-                .windows(2)
-                .any(|w| dist_to_segment_sq(x, y, w[0], w[1]) <= reach * reach),
-        }
-    }
-
-    /// Axis-aligned bounds `(min_x, min_y, max_x, max_y)` including the stroke width.
-    pub fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        let first = self.points.first()?;
-        let mut b = (first.x, first.y, first.x, first.y);
-        for p in &self.points {
-            b.0 = b.0.min(p.x);
-            b.1 = b.1.min(p.y);
-            b.2 = b.2.max(p.x);
-            b.3 = b.3.max(p.y);
-        }
-        let h = self.width * 0.5;
-        Some((b.0 - h, b.1 - h, b.2 + h, b.3 + h))
-    }
-}
-
-fn dist_sq(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    (ax - bx).powi(2) + (ay - by).powi(2)
-}
-
-fn dist_to_segment_sq(px: f32, py: f32, a: Point, b: Point) -> f32 {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let len_sq = dx * dx + dy * dy;
-    if len_sq == 0.0 {
-        return dist_sq(px, py, a.x, a.y);
-    }
-    let t = (((px - a.x) * dx + (py - a.y) * dy) / len_sq).clamp(0.0, 1.0);
-    dist_sq(px, py, a.x + t * dx, a.y + t * dy)
-}
-
 /// The drawing on one layer at one point in time (a "cel" in animation terms).
+///
+/// The pixels are saved separately as PNG files inside the project archive (see
+/// [`crate::io`]), so they're skipped by serde here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
-    pub strokes: Vec<Stroke>,
+    #[serde(skip)]
+    pub image: RasterImage,
 }
 
 impl Frame {
     pub fn is_empty(&self) -> bool {
-        self.strokes.is_empty()
+        self.image.is_empty()
     }
 }
 
@@ -156,8 +86,6 @@ pub struct Document {
     pub fps: u32,
     pub background: Color,
     pub layers: Vec<Layer>,
-    /// Next id handed out by [`Document::next_stroke_id`].
-    next_stroke_id: u64,
 }
 
 impl Default for Document {
@@ -176,20 +104,12 @@ impl Document {
             fps,
             background: Color::WHITE,
             layers: vec![Layer::new("Layer 1", 1)],
-            next_stroke_id: 1,
         }
     }
 
     /// Number of frames on the timeline (shared by every layer).
     pub fn frame_count(&self) -> usize {
         self.layers.first().map_or(0, |l| l.frames.len())
-    }
-
-    /// Hand out a fresh, never-used stroke id.
-    pub fn next_stroke_id(&mut self) -> StrokeId {
-        let id = StrokeId(self.next_stroke_id);
-        self.next_stroke_id += 1;
-        id
     }
 
     /// Does any layer have drawing on this frame? (Used for timeline markers.)
@@ -200,7 +120,7 @@ impl Document {
     }
 
     /// Make sure invariants hold after loading a file from disk.
-    pub(crate) fn validate(&mut self) -> Result<(), String> {
+    pub fn validate(&mut self) -> Result<(), String> {
         if self.layers.is_empty() {
             return Err("document has no layers".into());
         }
@@ -214,34 +134,9 @@ impl Document {
         if self.width == 0 || self.height == 0 || self.fps == 0 {
             return Err("canvas size and fps must be non-zero".into());
         }
-        // Never hand out an id that already exists, even if the file was hand-edited.
-        let max_id = self
-            .layers
-            .iter()
-            .flat_map(|l| &l.frames)
-            .flat_map(|f| &f.strokes)
-            .map(|s| s.id.0)
-            .max()
-            .unwrap_or(0);
-        self.next_stroke_id = self.next_stroke_id.max(max_id + 1);
+        if self.width > 16384 || self.height > 16384 {
+            return Err("canvas is larger than 16384 pixels".into());
+        }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hit_test_finds_nearby_segment() {
-        let s = Stroke {
-            id: StrokeId(1),
-            points: vec![Point::new(0.0, 0.0), Point::new(100.0, 0.0)],
-            color: Color::BLACK,
-            width: 2.0,
-        };
-        assert!(s.hit_test(50.0, 3.0, 2.5));
-        assert!(!s.hit_test(50.0, 10.0, 2.5));
-        assert!(!s.hit_test(110.0, 0.0, 2.0));
     }
 }

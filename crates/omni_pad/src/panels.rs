@@ -1,7 +1,7 @@
 //! Side panels: tools, layers, timeline and the status bar.
 
 use egui::{Color32, RichText, Sense, Vec2};
-use omni_core::{Command, Layer};
+use omni_core::{BrushSettings, Command, Layer};
 
 use crate::app::{OmniPadApp, Tool};
 
@@ -20,7 +20,62 @@ const SWATCHES: [Color32; 12] = [
     Color32::from_rgb(230, 120, 170),
 ];
 
+/// A named brush preset: its name and a function that produces its settings.
+pub type BrushPreset = (&'static str, fn() -> BrushSettings);
+
+/// Built-in brush presets.
+pub const BRUSH_PRESETS: [BrushPreset; 4] = [
+    ("Ink pen", || BrushSettings {
+        size: 8.0,
+        hardness: 0.95,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.08,
+        smoothing: 0.45,
+        pressure_size: true,
+        pressure_opacity: false,
+        min_size: 0.1,
+    }),
+    ("Pencil", || BrushSettings {
+        size: 3.0,
+        hardness: 0.9,
+        opacity: 0.9,
+        flow: 1.0,
+        spacing: 0.1,
+        smoothing: 0.2,
+        pressure_size: true,
+        pressure_opacity: true,
+        min_size: 0.4,
+    }),
+    ("Marker", || BrushSettings {
+        size: 20.0,
+        hardness: 0.8,
+        opacity: 0.6,
+        flow: 1.0,
+        spacing: 0.06,
+        smoothing: 0.2,
+        pressure_size: false,
+        pressure_opacity: false,
+        min_size: 0.5,
+    }),
+    ("Soft brush", || BrushSettings {
+        size: 60.0,
+        hardness: 0.0,
+        opacity: 1.0,
+        flow: 0.15,
+        spacing: 0.06,
+        smoothing: 0.1,
+        pressure_size: false,
+        pressure_opacity: true,
+        min_size: 0.5,
+    }),
+];
+
 pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical().show(ui, |ui| tools_contents(app, ui));
+}
+
+fn tools_contents(app: &mut OmniPadApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     ui.heading("Tools");
     ui.horizontal(|ui| {
@@ -31,8 +86,18 @@ pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
 
     match app.tool {
         Tool::Brush => {
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut app.brush_size, 1.0..=200.0).logarithmic(true));
+            ui.label(RichText::new("Presets").strong());
+            ui.horizontal_wrapped(|ui| {
+                for (name, make) in BRUSH_PRESETS {
+                    if ui
+                        .selectable_label(app.brush_preset == name, name)
+                        .clicked()
+                    {
+                        app.brush = make();
+                        app.brush_preset = name;
+                    }
+                }
+            });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Colour");
@@ -57,15 +122,16 @@ pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-        }
-        Tool::Eraser => {
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut app.eraser_size, 2.0..=300.0).logarithmic(true));
             ui.label(
-                RichText::new("Erases whole strokes on the active layer.")
+                RichText::new("Ctrl+click the canvas to pick a colour")
                     .small()
                     .weak(),
             );
+            ui.add_space(6.0);
+            brush_settings(ui, &mut app.brush, true);
+        }
+        Tool::Eraser => {
+            brush_settings(ui, &mut app.eraser, false);
         }
     }
 
@@ -81,6 +147,36 @@ pub fn tools(app: &mut OmniPadApp, ui: &mut egui::Ui) {
         });
         ui.label("Strength");
         ui.add(egui::Slider::new(&mut app.onion.opacity, 0.05..=1.0));
+    });
+}
+
+/// Sliders for one brush's settings.
+fn brush_settings(ui: &mut egui::Ui, b: &mut BrushSettings, show_flow: bool) {
+    let slider_width = ui.available_width() - 60.0;
+    ui.spacing_mut().slider_width = slider_width.max(80.0);
+    ui.label("Size  [ ]");
+    ui.add(egui::Slider::new(&mut b.size, 1.0..=500.0).logarithmic(true));
+    ui.label("Opacity");
+    ui.add(egui::Slider::new(&mut b.opacity, 0.01..=1.0));
+    ui.label("Hardness");
+    ui.add(egui::Slider::new(&mut b.hardness, 0.0..=1.0));
+    if show_flow {
+        ui.label("Flow");
+        ui.add(egui::Slider::new(&mut b.flow, 0.01..=1.0));
+    }
+    ui.label("Smoothing");
+    ui.add(egui::Slider::new(&mut b.smoothing, 0.0..=0.95));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Pen pressure").strong());
+    ui.checkbox(&mut b.pressure_size, "Changes size");
+    ui.checkbox(&mut b.pressure_opacity, "Changes opacity");
+    egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+        ui.label("Dab spacing");
+        ui.add(egui::Slider::new(&mut b.spacing, 0.02..=1.0).logarithmic(true));
+        ui.add_enabled_ui(b.pressure_size, |ui| {
+            ui.label("Smallest size (light pressure)");
+            ui.add(egui::Slider::new(&mut b.min_size, 0.0..=1.0));
+        });
     });
 }
 
@@ -204,16 +300,13 @@ pub fn timeline(app: &mut OmniPadApp, ui: &mut egui::Ui) {
             .clicked()
         {
             let at = app.current_frame + 1;
-            let mut cels: Vec<_> = app
+            // Tiles are shared copy-on-write, so this copy is cheap.
+            let cels = app
                 .doc
                 .layers
                 .iter()
                 .map(|l| l.frames[app.current_frame].clone())
                 .collect();
-            // The copies need ids of their own.
-            for s in cels.iter_mut().flat_map(|f| &mut f.strokes) {
-                s.id = app.doc.next_stroke_id();
-            }
             app.execute(Command::InsertFrame { at, cels });
             app.set_frame(at);
         }

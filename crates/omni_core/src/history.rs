@@ -23,7 +23,7 @@ pub struct History {
 
 impl Default for History {
     fn default() -> Self {
-        History::new(500)
+        History::new(200)
     }
 }
 
@@ -126,42 +126,36 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Color, Point, Stroke};
+    use crate::raster::{TILE_BYTES, Tile, TileCoord};
 
-    fn stroke(doc: &mut Document) -> Stroke {
-        Stroke {
-            id: doc.next_stroke_id(),
-            points: vec![Point::new(1.0, 1.0), Point::new(5.0, 5.0)],
-            color: Color::BLACK,
-            width: 3.0,
+    /// A command that paints one solid tile at (0, 0).
+    fn paint(layer: usize, frame: usize) -> Command {
+        Command::PaintTiles {
+            layer,
+            frame,
+            erase: false,
+            tiles: vec![(
+                TileCoord::new(0, 0),
+                Some(Tile::from_bytes(vec![255; TILE_BYTES])),
+            )],
         }
     }
 
     #[test]
-    fn undo_redo_stroke() {
+    fn undo_redo_paint() {
         let mut doc = Document::default();
         let mut h = History::default();
-        let s = stroke(&mut doc);
         let clean = h.state_id();
-        h.execute(
-            &mut doc,
-            Command::AddStroke {
-                layer: 0,
-                frame: 0,
-                stroke: s.clone(),
-                index: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(doc.layers[0].frames[0].strokes, vec![s.clone()]);
+        h.execute(&mut doc, paint(0, 0)).unwrap();
+        assert_eq!(doc.layers[0].frames[0].image.pixel(5, 5), [255; 4]);
         assert_ne!(h.state_id(), clean);
 
-        assert_eq!(h.undo(&mut doc).as_deref(), Some("Draw Stroke"));
-        assert!(doc.layers[0].frames[0].strokes.is_empty());
+        assert_eq!(h.undo(&mut doc).as_deref(), Some("Paint"));
+        assert!(doc.layers[0].frames[0].image.is_empty());
         assert_eq!(h.state_id(), clean, "undoing back to start is clean again");
 
         h.redo(&mut doc);
-        assert_eq!(doc.layers[0].frames[0].strokes, vec![s]);
+        assert_eq!(doc.layers[0].frames[0].image.pixel(5, 5), [255; 4]);
     }
 
     #[test]
@@ -176,17 +170,7 @@ mod tests {
             },
         )
         .unwrap();
-        let s = stroke(&mut doc);
-        h.execute(
-            &mut doc,
-            Command::AddStroke {
-                layer: 0,
-                frame: 1,
-                stroke: s,
-                index: None,
-            },
-        )
-        .unwrap();
+        h.execute(&mut doc, paint(0, 1)).unwrap();
         let before = doc.clone();
         h.execute(&mut doc, Command::DeleteFrame { at: 1 }).unwrap();
         assert_eq!(doc.frame_count(), 1);
@@ -213,21 +197,12 @@ mod tests {
     fn failed_batch_changes_nothing() {
         let mut doc = Document::default();
         let mut h = History::default();
-        let s = stroke(&mut doc);
         let before = doc.clone();
         let result = h.execute(
             &mut doc,
             Command::Batch {
                 label: "Test".into(),
-                commands: vec![
-                    Command::AddStroke {
-                        layer: 0,
-                        frame: 0,
-                        stroke: s,
-                        index: None,
-                    },
-                    Command::DeleteLayer { at: 7 },
-                ],
+                commands: vec![paint(0, 0), Command::DeleteLayer { at: 7 }],
             },
         );
         assert!(result.is_err());

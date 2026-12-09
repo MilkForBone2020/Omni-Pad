@@ -1,18 +1,70 @@
-//! The drawing canvas: view transform (zoom/pan), rendering strokes and pen input.
+//! The drawing canvas: zoom/pan, showing layers as GPU textures, and pen input.
 //!
-//! v0.1 draws strokes with egui's painter. The real brush engine (textured brushes,
-//! pressure-varying width, raster layers) moves to a dedicated wgpu renderer in a later
-//! milestone; the document model already stores pressure per point for that.
+//! How painting reaches the screen:
+//!
+//! 1. Each visible layer's current frame is uploaded to the GPU as one texture
+//!    (cached; rebuilt only when that image changes).
+//! 2. While you paint, the brush engine marks which 128×128 tiles changed. Only those
+//!    tiles are re-composited on the CPU and patched into the texture, so painting stays
+//!    fast even on a big canvas.
+//! 3. When you lift the pen, the stroke becomes an undoable command. The texture already
+//!    shows the result, so nothing needs re-uploading.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
-use egui::{Color32, PointerButton, Pos2, Rect, Sense, Vec2};
-use omni_core::{Command, Point, Stroke, StrokeId};
+use egui::{Color32, ColorImage, PointerButton, Pos2, Rect, Sense, TextureHandle, Vec2};
+use omni_core::{BlendMode, BrushStroke, Color, Document, Sample, TILE_SIZE};
 
 use crate::app::{OmniPadApp, Tool};
 
 const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 32.0;
+/// Keep at most this many layer textures on the GPU (each is canvas-sized).
+const MAX_CACHED_TEXTURES: usize = 24;
+
+/// Which image a texture shows: layer, frame and how it's tinted.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TexKey {
+    layer: usize,
+    frame: usize,
+    tint: Tint,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Tint {
+    None,
+    /// Onion skin colour for frames before / after the current one.
+    Before,
+    After,
+}
+
+impl Tint {
+    fn rgb(self) -> Option<[f32; 3]> {
+        match self {
+            Tint::None => None,
+            Tint::Before => Some([0.90, 0.27, 0.27]),
+            Tint::After => Some([0.24, 0.51, 0.92]),
+        }
+    }
+}
+
+struct CachedTexture {
+    handle: TextureHandle,
+    /// `RasterImage::generation` the texture was built from.
+    generation: u64,
+    /// Whether it was uploaded with pixelated (nearest) magnification.
+    pixelated: bool,
+    last_used: u64,
+}
+
+/// A brush or eraser stroke in progress.
+struct ActiveStroke {
+    engine: BrushStroke,
+    layer: usize,
+    frame: usize,
+    /// True once we've seen pen (touch) events: use their pressure, ignore mouse moves.
+    pen: bool,
+}
 
 pub struct CanvasState {
     /// Screen pixels per canvas pixel.
@@ -20,14 +72,10 @@ pub struct CanvasState {
     /// Offset of the canvas centre from the panel centre, in screen pixels.
     offset: Vec2,
     needs_fit: bool,
-    /// Stroke currently being drawn (canvas coordinates).
-    live_stroke: Option<Vec<Point>>,
-    /// Strokes touched by the eraser during the current drag; removed on release.
-    erasing: HashSet<StrokeId>,
-    /// Last eraser position, so fast moves still erase everything in between.
-    last_erase: Option<(f32, f32)>,
-    /// A brush/eraser gesture is in progress (primary button held on the canvas).
-    gesture_active: bool,
+    stroke: Option<ActiveStroke>,
+    textures: HashMap<TexKey, CachedTexture>,
+    /// Counts repaints, for evicting least-recently-used textures.
+    tick: u64,
 }
 
 impl Default for CanvasState {
@@ -36,10 +84,9 @@ impl Default for CanvasState {
             zoom: 1.0,
             offset: Vec2::ZERO,
             needs_fit: true,
-            live_stroke: None,
-            erasing: HashSet::new(),
-            last_erase: None,
-            gesture_active: false,
+            stroke: None,
+            textures: HashMap::new(),
+            tick: 0,
         }
     }
 }
@@ -56,6 +103,140 @@ impl CanvasState {
 
     pub fn zoom(&self) -> f32 {
         self.zoom
+    }
+
+    pub fn is_painting(&self) -> bool {
+        self.stroke.is_some()
+    }
+
+    /// Show pixels as crisp squares when zoomed in, smooth when zoomed out (like Krita).
+    fn want_pixelated(&self) -> bool {
+        self.zoom >= 2.0
+    }
+
+    fn texture_options(pixelated: bool) -> egui::TextureOptions {
+        if pixelated {
+            egui::TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                ..egui::TextureOptions::LINEAR
+            }
+        } else {
+            egui::TextureOptions::LINEAR
+        }
+    }
+
+    /// Get (building or refreshing if needed) the texture for a layer's frame.
+    fn texture(&mut self, ctx: &egui::Context, doc: &Document, key: TexKey) -> egui::TextureId {
+        let image = &doc.layers[key.layer].frames[key.frame].image;
+        let pixelated = self.want_pixelated();
+        let tick = self.tick;
+        if let Some(t) = self.textures.get_mut(&key)
+            && t.generation == image.generation()
+            && t.pixelated == pixelated
+        {
+            t.last_used = tick;
+            return t.handle.id();
+        }
+
+        // (Re)build the whole texture from the image tiles.
+        let (w, h) = (doc.width, doc.height);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        image.read_rect(0, 0, w, h, &mut px);
+        if let Some(rgb) = key.tint.rgb() {
+            tint_pixels(&mut px, rgb);
+        }
+        let color_image = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px);
+        let options = Self::texture_options(pixelated);
+        let generation = image.generation();
+
+        if let Some(t) = self.textures.get_mut(&key) {
+            t.handle.set(color_image, options);
+            t.generation = generation;
+            t.pixelated = pixelated;
+            t.last_used = tick;
+            return t.handle.id();
+        }
+        let handle = ctx.load_texture(
+            format!("layer{}_frame{}", key.layer, key.frame),
+            color_image,
+            options,
+        );
+        let id = handle.id();
+        self.textures.insert(
+            key,
+            CachedTexture {
+                handle,
+                generation,
+                pixelated,
+                last_used: tick,
+            },
+        );
+        id
+    }
+
+    fn evict_old_textures(&mut self) {
+        while self.textures.len() > MAX_CACHED_TEXTURES {
+            let oldest = self
+                .textures
+                .iter()
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => self.textures.remove(&k),
+                None => break,
+            };
+        }
+    }
+
+    /// Patch the tiles the active stroke changed into its layer's texture.
+    fn upload_stroke_preview(&mut self, doc: &Document) {
+        let Some(stroke) = &mut self.stroke else {
+            return;
+        };
+        let key = TexKey {
+            layer: stroke.layer,
+            frame: stroke.frame,
+            tint: Tint::None,
+        };
+        let Some(tex) = self.textures.get_mut(&key) else {
+            return;
+        };
+        let image = &doc.layers[stroke.layer].frames[stroke.frame].image;
+        let options = Self::texture_options(tex.pixelated);
+        let (cw, ch) = (doc.width as i32, doc.height as i32);
+        let t = TILE_SIZE as i32;
+
+        for coord in stroke.engine.take_dirty_tiles() {
+            let (ox, oy) = coord.origin();
+            // Part of the tile that's on the canvas.
+            let (w, h) = ((cw - ox).min(t), (ch - oy).min(t));
+            if ox < 0 || oy < 0 || w <= 0 || h <= 0 {
+                continue;
+            }
+            let tile = stroke.engine.composite_tile(coord, image.tile(coord));
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            if let Some(tile) = &tile {
+                let src = tile.bytes();
+                for row in 0..h {
+                    let s = (row * t * 4) as usize;
+                    let d = (row * w * 4) as usize;
+                    px[d..d + (w * 4) as usize].copy_from_slice(&src[s..s + (w * 4) as usize]);
+                }
+            }
+            let patch = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px);
+            tex.handle
+                .set_partial([ox as usize, oy as usize], patch, options);
+        }
+    }
+}
+
+/// Recolour premultiplied pixels to a flat tint, keeping their alpha (for onion skins).
+fn tint_pixels(px: &mut [u8], rgb: [f32; 3]) {
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as f32;
+        p[0] = (rgb[0] * a) as u8;
+        p[1] = (rgb[1] * a) as u8;
+        p[2] = (rgb[2] * a) as u8;
     }
 }
 
@@ -88,6 +269,7 @@ pub fn show(app: &mut OmniPadApp, ui: &mut egui::Ui) {
     let panel = ui.max_rect();
     let response = ui.allocate_rect(panel, Sense::click_and_drag());
     let doc_size = Vec2::new(app.doc.width as f32, app.doc.height as f32);
+    app.canvas.tick += 1;
 
     if app.canvas.needs_fit && panel.width() > 0.0 {
         let z = (panel.width() / doc_size.x).min(panel.height() / doc_size.y) * 0.9;
@@ -98,9 +280,9 @@ pub fn show(app: &mut OmniPadApp, ui: &mut egui::Ui) {
 
     handle_view_input(app, ui, &response, panel, doc_size);
     let view = view_for(&app.canvas, panel, doc_size);
-    handle_draw_input(app, ui, &response, view);
-
+    handle_paint_input(app, ui, &response, view);
     paint(app, ui, panel, view);
+    app.canvas.evict_old_textures();
 }
 
 fn handle_view_input(
@@ -130,151 +312,162 @@ fn handle_view_input(
     }
 }
 
-fn handle_draw_input(app: &mut OmniPadApp, ui: &egui::Ui, response: &egui::Response, view: View) {
-    // Raw pointer state rather than egui's click/drag detection: drag detection only kicks
-    // in after the pointer has moved a little, which would cut off the start of strokes.
-    let (pressed, down, released, origin, latest) = ui.input(|i| {
+fn handle_paint_input(app: &mut OmniPadApp, ui: &egui::Ui, response: &egui::Response, view: View) {
+    // Raw pointer state rather than egui's click/drag detection: drag detection only
+    // kicks in after the pointer has moved a little, which would cut off stroke starts.
+    let (pressed, down, released, origin, latest, ctrl) = ui.input(|i| {
         (
             i.pointer.primary_pressed(),
             i.pointer.primary_down(),
             i.pointer.primary_released(),
             i.pointer.press_origin(),
             i.pointer.latest_pos(),
+            i.modifiers.command,
         )
     });
     let Some(pos) = latest else { return };
-    let (x, y) = view.to_canvas(pos);
 
-    if pressed && !app.canvas.gesture_active && response.contains_pointer() {
+    // Ctrl+click picks a colour from the canvas (like Krita).
+    if pressed && ctrl && response.contains_pointer() && app.canvas.stroke.is_none() {
+        let (x, y) = view.to_canvas(pos);
+        if let Some(c) = pick_color(&app.doc, app.current_frame, x, y) {
+            app.brush_color = c;
+            app.tool = Tool::Brush;
+        }
+        return;
+    }
+
+    // Start a stroke.
+    if pressed && !ctrl && app.canvas.stroke.is_none() && response.contains_pointer() {
         let origin = origin.unwrap_or(pos);
         if response.rect.contains(origin) {
-            app.playing = false;
-            app.canvas.gesture_active = true;
-            let (ox, oy) = view.to_canvas(origin);
-            match app.tool {
-                Tool::Brush => app.canvas.live_stroke = Some(vec![Point::new(ox, oy)]),
-                Tool::Eraser => {
-                    app.canvas.erasing.clear();
-                    app.canvas.last_erase = Some((ox, oy));
-                }
-            }
+            start_stroke(app, ui.ctx(), view.to_canvas(origin));
         }
     }
 
-    let primary_down = app.canvas.gesture_active && (down || released);
-    if primary_down {
-        // Use every pointer event from this frame, not just the latest position, so fast
-        // strokes keep their shape even when the mouse reports faster than we repaint.
-        let mut samples: Vec<(f32, f32)> = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::PointerMoved(p) => Some(view.to_canvas(*p)),
-                    _ => None,
-                })
-                .collect()
-        });
-        samples.push((x, y));
+    let Some(stroke) = &mut app.canvas.stroke else {
+        return;
+    };
 
-        match app.tool {
-            Tool::Brush => {
-                if let Some(points) = &mut app.canvas.live_stroke {
-                    // Skip tiny moves so strokes don't store thousands of duplicate points.
-                    let min_step = 0.75 / view.zoom;
-                    for (sx, sy) in samples {
-                        let last = points.last().copied();
-                        if last.is_none_or(|l| (l.x - sx).hypot(l.y - sy) >= min_step) {
-                            points.push(Point::new(sx, sy));
-                        }
-                    }
+    // Feed every pointer event from this frame to the brush, not just the latest position,
+    // so fast strokes keep their shape when the mouse reports faster than we repaint.
+    // Pen input arrives as touch events carrying pressure.
+    if down || released {
+        let events = ui.input(|i| i.events.clone());
+        for e in events {
+            match e {
+                egui::Event::Touch {
+                    pos, force, phase, ..
+                } if phase != egui::TouchPhase::Cancel => {
+                    stroke.pen = true;
+                    let (x, y) = view.to_canvas(pos);
+                    let pressure = force.unwrap_or(1.0).clamp(0.0, 1.0);
+                    stroke.engine.add_sample(Sample::new(x, y, pressure));
                 }
-            }
-            Tool::Eraser => {
-                let radius = app.eraser_size * 0.5;
-                for (x, y) in samples {
-                    let (px, py) = app.canvas.last_erase.unwrap_or((x, y));
-                    app.canvas.last_erase = Some((x, y));
-                    // Sample along the path since the last event, at most half a radius apart.
-                    let dist = (x - px).hypot(y - py);
-                    let steps = (dist / (radius * 0.5).max(0.5)).ceil().clamp(1.0, 1000.0) as usize;
-                    let Some(frame) = app
-                        .doc
-                        .layers
-                        .get(app.active_layer)
-                        .and_then(|l| l.frames.get(app.current_frame))
-                    else {
-                        break;
-                    };
-                    for i in 0..=steps {
-                        let t = i as f32 / steps as f32;
-                        let (sx, sy) = (px + (x - px) * t, py + (y - py) * t);
-                        for s in &frame.strokes {
-                            if s.hit_test(sx, sy, radius) {
-                                app.canvas.erasing.insert(s.id);
-                            }
-                        }
-                    }
+                egui::Event::PointerMoved(p) if !stroke.pen => {
+                    let (x, y) = view.to_canvas(p);
+                    stroke.engine.add_sample(Sample::new(x, y, 1.0));
                 }
+                _ => {}
             }
         }
         ui.ctx().request_repaint();
     }
 
-    // Finish on release (or if the button somehow came up without us seeing it).
-    if app.canvas.gesture_active && (released || !down) {
-        finish_gesture(app);
+    app.canvas.upload_stroke_preview(&app.doc);
+
+    // Finish on release (or if the button came up without us seeing it).
+    if released || !down {
+        finish_stroke(app);
     }
 }
 
-fn finish_gesture(app: &mut OmniPadApp) {
-    app.canvas.gesture_active = false;
-    app.canvas.last_erase = None;
-    if let Some(points) = app.canvas.live_stroke.take() {
-        let c = app.brush_color;
-        let stroke = Stroke {
-            id: app.doc.next_stroke_id(),
-            points,
-            color: omni_core::Color::rgba(c.r(), c.g(), c.b(), c.a()),
-            width: app.brush_size,
+fn start_stroke(app: &mut OmniPadApp, ctx: &egui::Context, (x, y): (f32, f32)) {
+    app.playing = false;
+    let (settings, mode) = match app.tool {
+        Tool::Brush => {
+            let c = app.brush_color;
+            // egui colours are premultiplied; the brush wants straight alpha.
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            (app.brush.clone(), BlendMode::Paint(Color::rgba(r, g, b, a)))
+        }
+        Tool::Eraser => (app.eraser.clone(), BlendMode::Erase),
+    };
+    let mut engine = BrushStroke::new(settings, mode, app.doc.width, app.doc.height);
+    engine.add_sample(Sample::new(x, y, 1.0));
+    let (layer, frame) = (app.active_layer, app.current_frame);
+    // Make sure the layer's texture exists so the preview can be patched into it.
+    app.canvas.texture(
+        ctx,
+        &app.doc,
+        TexKey {
+            layer,
+            frame,
+            tint: Tint::None,
+        },
+    );
+    app.canvas.stroke = Some(ActiveStroke {
+        engine,
+        layer,
+        frame,
+        pen: false,
+    });
+    app.canvas.upload_stroke_preview(&app.doc);
+}
+
+fn finish_stroke(app: &mut OmniPadApp) {
+    let Some(mut stroke) = app.canvas.stroke.take() else {
+        return;
+    };
+    stroke.engine.finish();
+    // Push the last bit of the stroke to the screen.
+    let (layer, frame) = (stroke.layer, stroke.frame);
+    app.canvas.stroke = Some(stroke);
+    app.canvas.upload_stroke_preview(&app.doc);
+    let stroke = app.canvas.stroke.take().unwrap();
+
+    let image = &app.doc.layers[layer].frames[frame].image;
+    let Some(command) = stroke.engine.into_command(layer, frame, image) else {
+        return;
+    };
+    if app.execute(command) {
+        // The texture already shows the committed result: just record the new generation
+        // so it isn't rebuilt from scratch.
+        let generation = app.doc.layers[layer].frames[frame].image.generation();
+        let key = TexKey {
+            layer,
+            frame,
+            tint: Tint::None,
         };
-        app.execute(Command::AddStroke {
-            layer: app.active_layer,
-            frame: app.current_frame,
-            stroke,
-            index: None,
-        });
+        if let Some(t) = app.canvas.textures.get_mut(&key) {
+            t.generation = generation;
+        }
     }
-    if !app.canvas.erasing.is_empty() {
-        let mut ids: Vec<_> = app.canvas.erasing.drain().collect();
-        ids.sort();
-        let commands = ids
-            .into_iter()
-            .map(|stroke_id| Command::RemoveStroke {
-                layer: app.active_layer,
-                frame: app.current_frame,
-                stroke_id,
-            })
-            .collect();
-        app.execute(Command::Batch {
-            label: "Erase".into(),
-            commands,
-        });
+}
+
+/// The visible colour at a canvas position (all visible layers over the background).
+fn pick_color(doc: &Document, frame: usize, x: f32, y: f32) -> Option<Color32> {
+    let (px, py) = (x.floor() as i32, y.floor() as i32);
+    if px < 0 || py < 0 || px >= doc.width as i32 || py >= doc.height as i32 {
+        return None;
     }
+    let bg = doc.background;
+    let mut out = [bg.r, bg.g, bg.b, 255];
+    for layer in doc.layers.iter().filter(|l| l.visible) {
+        let p = layer.frames[frame].image.pixel(px, py);
+        omni_core::raster::blend_over(&mut out, p.map(|v| v as f32 / 255.0));
+    }
+    Some(Color32::from_rgb(out[0], out[1], out[2]))
 }
 
 // ------------------------------------------------------------------ painting
 
-fn to_color32(c: omni_core::Color) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
-}
-
-fn paint(app: &OmniPadApp, ui: &egui::Ui, panel: Rect, view: View) {
+fn paint(app: &mut OmniPadApp, ui: &egui::Ui, panel: Rect, view: View) {
+    let ctx = ui.ctx().clone();
     let painter = ui.painter_at(panel);
-    let doc = &app.doc;
-    let paper = Rect::from_min_max(
-        view.to_screen(0.0, 0.0),
-        view.to_screen(doc.width as f32, doc.height as f32),
-    );
+    let (w, h) = (app.doc.width as f32, app.doc.height as f32);
+    let paper = Rect::from_min_max(view.to_screen(0.0, 0.0), view.to_screen(w, h));
+    let bg = app.doc.background;
 
     // Drop shadow + paper.
     painter.rect_filled(
@@ -282,93 +475,86 @@ fn paint(app: &OmniPadApp, ui: &egui::Ui, panel: Rect, view: View) {
         0.0,
         Color32::from_black_alpha(90),
     );
-    painter.rect_filled(paper, 0.0, to_color32(doc.background));
-    let painter = painter.with_clip_rect(paper.intersect(panel));
+    painter.rect_filled(paper, 0.0, Color32::from_rgb(bg.r, bg.g, bg.b));
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
-    // Onion skin: earlier frames tinted red, later frames tinted blue, fading with distance.
+    // Which textures to draw, bottom first: onion skins, then the current frame's layers.
+    let mut draws: Vec<(TexKey, f32)> = Vec::new();
+    let n = app.doc.frame_count();
     if app.onion.enabled && !app.playing {
-        let n = doc.frame_count();
-        let tints = (1..=app.onion.before)
-            .filter_map(|d| {
-                app.current_frame
-                    .checked_sub(d)
-                    .map(|f| (f, d, (230, 70, 70)))
-            })
-            .chain(
-                (1..=app.onion.after)
-                    .map(|d| (app.current_frame + d, d, (60, 130, 235)))
-                    .filter(|(f, _, _)| *f < n),
-            );
-        for (frame, distance, (r, g, b)) in tints {
-            let alpha = app.onion.opacity / distance as f32;
-            let tint = Color32::from_rgba_unmultiplied(r, g, b, (alpha * 255.0) as u8);
-            for layer in doc.layers.iter().filter(|l| l.visible) {
-                for s in &layer.frames[frame].strokes {
-                    paint_stroke(&painter, view, s, Some(tint));
+        let current = app.current_frame;
+        let before = (1..=app.onion.before)
+            .rev()
+            .filter_map(|d| current.checked_sub(d).map(|f| (f, d, Tint::Before)));
+        let after = (1..=app.onion.after)
+            .rev()
+            .map(|d| (current + d, d, Tint::After))
+            .filter(|(f, _, _)| *f < n);
+        for (frame, distance, tint) in before.chain(after) {
+            let opacity = app.onion.opacity / distance as f32;
+            for (li, layer) in app.doc.layers.iter().enumerate() {
+                if layer.visible && !layer.frames[frame].image.is_empty() {
+                    draws.push((
+                        TexKey {
+                            layer: li,
+                            frame,
+                            tint,
+                        },
+                        opacity,
+                    ));
                 }
             }
         }
     }
-
-    // Current frame, bottom layer first.
-    for (li, layer) in doc.layers.iter().enumerate() {
-        if !layer.visible {
-            continue;
-        }
-        for s in &layer.frames[app.current_frame].strokes {
-            if li == app.active_layer && app.canvas.erasing.contains(&s.id) {
-                continue;
-            }
-            paint_stroke(&painter, view, s, None);
+    for (li, layer) in app.doc.layers.iter().enumerate() {
+        let painting_here = app
+            .canvas
+            .stroke
+            .as_ref()
+            .is_some_and(|s| s.layer == li && s.frame == app.current_frame);
+        if layer.visible && (painting_here || !layer.frames[app.current_frame].image.is_empty()) {
+            draws.push((
+                TexKey {
+                    layer: li,
+                    frame: app.current_frame,
+                    tint: Tint::None,
+                },
+                1.0,
+            ));
         }
     }
 
-    // The stroke being drawn right now.
-    if let Some(points) = &app.canvas.live_stroke {
-        let c = app.brush_color;
-        let live = Stroke {
-            id: StrokeId(0),
-            points: points.clone(),
-            color: omni_core::Color::rgba(c.r(), c.g(), c.b(), c.a()),
-            width: app.brush_size,
-        };
-        paint_stroke(&painter, view, &live, None);
+    for (key, opacity) in draws {
+        let id = app.canvas.texture(&ctx, &app.doc, key);
+        let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+        painter.image(id, paper, uv, tint);
     }
 
     // Brush outline under the cursor.
-    if let Some(hover) = ui.ctx().pointer_hover_pos().filter(|p| panel.contains(*p)) {
+    if let Some(hover) = ctx.pointer_hover_pos().filter(|p| panel.contains(*p)) {
         let size = match app.tool {
-            Tool::Brush => app.brush_size,
-            Tool::Eraser => app.eraser_size,
+            Tool::Brush => app.brush.size,
+            Tool::Eraser => app.eraser.size,
         };
         let r = (size * 0.5 * view.zoom).max(1.5);
-        let p = ui.painter_at(panel);
-        p.circle_stroke(hover, r + 1.0, (1.0, Color32::WHITE));
-        p.circle_stroke(hover, r, (1.0, Color32::BLACK));
+        painter.circle_stroke(hover, r + 1.0, (1.0, Color32::from_white_alpha(200)));
+        painter.circle_stroke(hover, r, (1.0, Color32::from_black_alpha(200)));
     }
 }
 
-fn paint_stroke(painter: &egui::Painter, view: View, stroke: &Stroke, tint: Option<Color32>) {
-    let color = tint.unwrap_or_else(|| to_color32(stroke.color));
-    let width = (stroke.width * view.zoom).max(0.5);
-    let pts: Vec<Pos2> = stroke
-        .points
-        .iter()
-        .map(|p| view.to_screen(p.x, p.y))
-        .collect();
-    match pts.as_slice() {
-        [] => {}
-        [p] => {
-            painter.circle_filled(*p, width * 0.5, color);
-        }
-        [first, .., last] => {
-            let (first, last) = (*first, *last);
-            painter.line(pts, egui::Stroke::new(width, color));
-            // Round caps. (Translucent colours would show darker dots, so skip them there.)
-            if color.a() == 255 && width > 2.0 {
-                painter.circle_filled(first, width * 0.5, color);
-                painter.circle_filled(last, width * 0.5, color);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tint_keeps_alpha() {
+        let mut px = [10, 10, 10, 128];
+        tint_pixels(&mut px, [1.0, 0.0, 0.0]);
+        assert_eq!(px, [128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn tile_coord_matches_origin() {
+        assert_eq!(omni_core::TileCoord::new(2, 1).origin(), (256, 128));
     }
 }
